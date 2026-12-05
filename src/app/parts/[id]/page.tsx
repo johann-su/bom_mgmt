@@ -2,14 +2,13 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { asc, eq } from "drizzle-orm";
-import { ArrowRightLeft, ClipboardList, Inbox, PackagePlus, Pencil, ShoppingCart } from "lucide-react";
+import { ArrowRightLeft, ClipboardList, Inbox, PackagePlus, Pencil } from "lucide-react";
 import { db } from "@/db";
 import { bomItems, boms, files, parts, stock } from "@/db/schema";
 import { requireSession } from "@/lib/auth";
 import { loadLocationOptions } from "@/lib/locations";
 import { recentMovements } from "@/lib/movement-queries";
 import { formatQuantity } from "@/lib/format";
-import { supplierName } from "@/lib/part-input";
 import { formatStock, isLowStock, toPickerValue, totalStock, TRACKING_INFO } from "@/lib/stock";
 import { isUuid } from "@/lib/utils";
 import { iconUrl, isIconId, loadIcons } from "@/lib/label-icons";
@@ -33,6 +32,7 @@ import { DeletePartButton } from "./delete-part-button";
 import { ForgetLocationButton } from "./forget-location-button";
 import { OrderButton } from "./order-button";
 import { PartFiles } from "./part-files";
+import { PartSuppliers } from "./part-suppliers";
 
 export const dynamic = "force-dynamic";
 
@@ -133,6 +133,7 @@ export default async function PartPage({ params }: Params) {
               from the preferred (first) supplier; the others are in its menu. */}
           <OrderButton
             urls={part.orderUrls}
+            offers={part.orderOffers}
             variant={low || (counted && total === 0) ? "default" : "outline"}
           />
 
@@ -327,32 +328,7 @@ export default async function PartPage({ params }: Params) {
           )}
 
           {part.orderUrls.length > 0 && (
-            <Card>
-              <CardHeader>
-                <CardTitle className="text-base">Suppliers</CardTitle>
-              </CardHeader>
-              <CardContent>
-                <ul className="grid gap-1.5 text-sm">
-                  {part.orderUrls.map((url, index) => (
-                    <li key={url} className="flex items-center gap-2">
-                      <ShoppingCart className="size-4 shrink-0 text-muted-foreground" />
-                      <a
-                        href={url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        title={url}
-                        className="flex-1 truncate hover:underline"
-                      >
-                        {supplierName(url)}
-                      </a>
-                      {index === 0 && part.orderUrls.length > 1 && (
-                        <Badge variant="secondary">Preferred</Badge>
-                      )}
-                    </li>
-                  ))}
-                </ul>
-              </CardContent>
-            </Card>
+            <PartSuppliers partId={id} urls={part.orderUrls} offers={part.orderOffers} />
           )}
 
           <Card>

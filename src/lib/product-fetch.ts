@@ -9,10 +9,12 @@ import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { isPublicAddress } from "@/lib/net-guard";
 import {
+  extractOffer,
   extractProductInfo,
   mergeShopifyProduct,
   shopifyProductJsonUrl,
   type ProductInfo,
+  type ProductOffer,
 } from "@/lib/product-page";
 
 const MAX_BYTES = 3_000_000;
@@ -29,13 +31,9 @@ export async function fetchProductInfo(
 ): Promise<{ product: ProductInfo } | { error: string }> {
   const signal = AbortSignal.timeout(TIMEOUT_MS);
   try {
-    const page = await guardedFetch(url, "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8", signal);
+    const page = await fetchPage(url, signal);
     if ("error" in page) return page;
-    if (!/html|xml/i.test(page.res.headers.get("content-type") ?? "")) {
-      await page.res.body?.cancel();
-      return { error: "The link is not a web page" };
-    }
-    const html = new TextDecoder().decode(await readCapped(page.res, MAX_BYTES));
+    const { html } = page;
     let product = extractProductInfo(html, page.url);
 
     const shopifyUrl = shopifyProductJsonUrl(html, page.url);
@@ -54,6 +52,32 @@ export async function fetchProductInfo(
     if (signal.aborted) return { error: "The shop took too long to answer" };
     return { error: `Could not load the page${err instanceof Error ? `: ${err.message}` : ""}` };
   }
+}
+
+/** The price, availability and stock an order link's page states right now. */
+export async function fetchProductOffer(
+  url: string,
+): Promise<{ offer: ProductOffer } | { error: string }> {
+  const signal = AbortSignal.timeout(TIMEOUT_MS);
+  try {
+    const page = await fetchPage(url, signal);
+    if ("error" in page) return page;
+    const offer = extractOffer(page.html);
+    return offer ? { offer } : { error: "The page shows no price data" };
+  } catch (err) {
+    if (signal.aborted) return { error: "The shop took too long to answer" };
+    return { error: `Could not load the page${err instanceof Error ? `: ${err.message}` : ""}` };
+  }
+}
+
+async function fetchPage(url: string, signal: AbortSignal): Promise<{ html: string; url: string } | { error: string }> {
+  const page = await guardedFetch(url, "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8", signal);
+  if ("error" in page) return page;
+  if (!/html|xml/i.test(page.res.headers.get("content-type") ?? "")) {
+    await page.res.body?.cancel();
+    return { error: "The link is not a web page" };
+  }
+  return { html: new TextDecoder().decode(await readCapped(page.res, MAX_BYTES)), url: page.url };
 }
 
 /**

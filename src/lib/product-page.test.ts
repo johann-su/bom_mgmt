@@ -1,6 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { clean, extractProductInfo, mergeShopifyProduct, shopifyProductJsonUrl } from "@/lib/product-page";
+import {
+  clean,
+  extractOffer,
+  extractProductInfo,
+  mergeShopifyProduct,
+  parsePrice,
+  shopifyProductJsonUrl,
+} from "@/lib/product-page";
 
 const PAGE = "https://shop.example.com/products/ne555";
 
@@ -217,4 +224,92 @@ test("the datasheet comes from subjectOf, else from a 'datasheet' PDF link on th
     lcscPage({ subjectOf: undefined }) +
     `<a href="/terms.pdf">Terms</a><a href="/docs/ne555.pdf"><span>Data sheet</span></a>`;
   assert.equal(extractProductInfo(linked, LCSC_URL)?.datasheet, "https://www.lcsc.com/docs/ne555.pdf");
+});
+
+// --- extractOffer: the price check of the Suppliers card ---------------------
+
+test("offer from JSON-LD: price, ISO currency, availability URL and stock count (LCSC's shape)", () => {
+  const html = jsonLd({
+    "@type": "Product",
+    name: "ESP32-WROOM-32E",
+    offers: {
+      "@type": "Offer",
+      price: 2.5637,
+      priceCurrency: "usd",
+      availability: "http://schema.org/InStock",
+      inventoryLevel: 11438,
+    },
+  });
+  assert.deepEqual(extractOffer(html), { price: 2.5637, currency: "USD", availability: "in_stock", stock: 11438 });
+});
+
+test("offer from JSON-LD: an AggregateOffer's lowPrice, a QuantitativeValue stock, a BackOrder", () => {
+  const html = jsonLd({
+    "@type": "Product",
+    name: "Header",
+    offers: [
+      {
+        "@type": "AggregateOffer",
+        lowPrice: "0.12",
+        highPrice: "0.40",
+        priceCurrency: "EUR",
+        availability: "https://schema.org/BackOrder",
+        inventoryLevel: { "@type": "QuantitativeValue", value: "1.200" },
+      },
+    ],
+  });
+  assert.deepEqual(extractOffer(html), { price: 0.12, currency: "EUR", availability: "on_order", stock: 1200 });
+});
+
+test("offer from microdata when there's no JSON-LD offer (reichelt marks prices up this way)", () => {
+  const html = `<html><body>
+    <div itemscope itemtype="http://schema.org/Product"><span itemprop="name">WAGO 221-612</span>
+      <div itemprop="offers" itemscope="itemscope" itemtype="http://schema.org/Offer" class="productPrice">
+        <meta itemprop="price" content="0.99"><meta itemprop="priceCurrency" content="EUR">
+        <link itemprop="availability"
+              href="http://schema.org/InStock">
+      </div>
+    </div>
+    <div class="related"><meta itemprop="price" content="1.65"></div>
+  </body></html>`;
+  // The first price is the product's own; related items further down don't override it.
+  assert.deepEqual(extractOffer(html), { price: 0.99, currency: "EUR", availability: "in_stock", stock: null });
+});
+
+test("microdata price written as element text with a decimal comma", () => {
+  const html = `<span itemprop="price">1,65</span><span itemprop="priceCurrency">EUR</span>`;
+  assert.equal(extractOffer(html)?.price, 1.65);
+});
+
+test("offer from product:/og: meta tags as the last resort, with og-style availability words", () => {
+  const html = `<head>
+    <meta property="product:price:amount" content="12.50">
+    <meta property="product:price:currency" content="EUR">
+    <meta property="product:availability" content="out of stock">
+  </head>`;
+  assert.deepEqual(extractOffer(html), { price: 12.5, currency: "EUR", availability: "out_of_stock", stock: null });
+});
+
+test("no offer when the page states neither price nor availability (a maker's catalogue page)", () => {
+  // wago.com: a Product with specs but nothing to buy.
+  assert.equal(extractOffer(jsonLd({ "@type": "Product", name: "221-612", brand: "WAGO" })), null);
+  assert.equal(extractOffer("<html><body>Hello</body></html>"), null);
+});
+
+test("availability alone is still an offer; a stock that isn't a bare number is dropped", () => {
+  const html = jsonLd({
+    "@type": "Product",
+    name: "Relay",
+    offers: { "@type": "Offer", availability: "OutOfStock", inventoryLevel: "5-7 days" },
+  });
+  assert.deepEqual(extractOffer(html), { price: null, currency: "", availability: "out_of_stock", stock: null });
+});
+
+test("parsePrice: the last ',' or '.' is the decimal point, the other separates thousands", () => {
+  assert.equal(parsePrice("0.99"), 0.99);
+  assert.equal(parsePrice("0,99"), 0.99);
+  assert.equal(parsePrice("1.234,56"), 1234.56);
+  assert.equal(parsePrice("€ 1,234.56"), 1234.56);
+  assert.equal(parsePrice("12"), 12);
+  assert.equal(parsePrice("on request"), null);
 });

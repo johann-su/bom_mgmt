@@ -21,6 +21,7 @@ import type { PartAttribute } from "@/lib/part-attributes";
 import type { MovementKind, Tracking } from "@/lib/stock";
 import type { LabelTemplate } from "@/lib/label-template";
 import type { LabelSlots } from "@/lib/label-slots";
+import type { SupplierOffer } from "@/lib/supplier-offers";
 
 // --- BetterAuth tables ---
 // Property names must stay as spelled: the drizzle adapter looks each
@@ -405,6 +406,9 @@ export const parts = pgTable(
     // preferred one first; empty = none. Shown as "Order" links, prominently
     // once stock runs low.
     orderUrls: text("order_urls").array().notNull().default(sql`'{}'::text[]`),
+    // The last "Check prices" of those links — price, availability, stock per
+    // URL (src/lib/supplier-offers.ts); [] = never checked.
+    orderOffers: jsonb("order_offers").$type<SupplierOffer[]>().notNull().default([]),
     // A label-icon catalogue id ("screw/hardware/nuts/hex-nut",
     // src/lib/label-icons.json) shown as the thumbnail while the part has no
     // image; "" = none.

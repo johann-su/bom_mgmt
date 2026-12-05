@@ -7,8 +7,9 @@
 // for the real HTML description. Descriptions come out as Markdown
 // (src/lib/markdown.ts). Distributors (LCSC, …) add a category, specs as
 // additionalProperty and the datasheet as subjectOf — those become the
-// suggested category, attributes and a file to attach. Pure: the fetching
-// lives in src/lib/product-fetch.ts.
+// suggested category, attributes and a file to attach. extractOffer reads just
+// the buying side (price, availability, stock) for the Suppliers card's price
+// check. Pure: the fetching lives in src/lib/product-fetch.ts.
 
 import { htmlToMarkdown, looksLikeHtml } from "@/lib/markdown";
 import { normalizeAttributes, type PartAttribute } from "@/lib/part-attributes";
@@ -25,6 +26,17 @@ export type ProductInfo = {
   category: string[]; // the shop's category path, broadest first; [] if unknown
   attributes: PartAttribute[]; // specs ("Package: SOT-23-5")
   datasheet: string; // absolute URL of the datasheet, or ""
+};
+
+/** Whether the shop can sell it now, later, or not at all. */
+export type Availability = "in_stock" | "on_order" | "out_of_stock";
+
+/** What a product page says about buying the item (see extractOffer). */
+export type ProductOffer = {
+  price: number | null; // per item as sold — a pack counts as one item
+  currency: string; // ISO 4217 code, "" if the page didn't say
+  availability: Availability | null;
+  stock: number | null; // units on hand, if the shop publishes a count
 };
 
 function emptyInfo(): ProductInfo {
@@ -71,6 +83,96 @@ export function extractProductInfo(html: string, pageUrl: string): ProductInfo |
   // product when the page says it is one.
   if (!node && meta["og:type"]?.toLowerCase() !== "product" && !meta["product:brand"]) return null;
   return info.name || info.mpn ? info : null;
+}
+
+/**
+ * The page's offer, for comparing suppliers: schema.org Offer data from the
+ * Product's JSON-LD (or a lone Offer node), else microdata (itemprop="price",
+ * as reichelt marks it up), else product:/og: meta tags — field by field, so
+ * a page with JSON-LD stock but a microdata price still yields both. Null
+ * when the page states neither a price nor an availability.
+ */
+export function extractOffer(html: string): ProductOffer | null {
+  const blocks = jsonLdBlocks(html);
+  const product = findNode(blocks, PRODUCT_TYPES);
+  const ld = firstNode(product?.offers) ?? findNode(blocks, OFFER_TYPES);
+  const micro = readMicrodata(html, ["price", "priceCurrency", "availability", "inventoryLevel"]);
+  const meta = readMeta(html);
+
+  const ldPrice = ld ? priceOf(ld) : null;
+  const microPrice = micro.price ? { amount: micro.price, currency: micro.priceCurrency ?? "" } : null;
+  const priced = [ldPrice, microPrice, metaPrice(meta)].find((p) => p && parsePrice(p.amount) !== null);
+  const availability =
+    availabilityOf(text(ld?.availability)) ??
+    availabilityOf(micro.availability ?? "") ??
+    availabilityOf(meta["product:availability"] || meta["og:availability"] || "");
+  const stock = quantityOf(ld?.inventoryLevel) ?? quantityOf(micro.inventoryLevel);
+
+  if (!priced && !availability) return null;
+  return {
+    price: priced ? parsePrice(priced.amount) : null,
+    currency: priced?.currency.toUpperCase() ?? "",
+    availability,
+    stock,
+  };
+}
+
+const OFFER_TYPES = new Set(["offer", "aggregateoffer"]);
+
+// schema.org ItemAvailability, by the last segment of its URL
+// ("https://schema.org/InStock") or the bare/og: word ("in stock", "oos").
+const AVAILABILITY: Record<string, Availability> = {
+  instock: "in_stock",
+  limitedavailability: "in_stock",
+  onlineonly: "in_stock",
+  instoreonly: "in_stock",
+  backorder: "on_order",
+  preorder: "on_order",
+  presale: "on_order",
+  madetoorder: "on_order",
+  availablefororder: "on_order",
+  outofstock: "out_of_stock",
+  oos: "out_of_stock",
+  soldout: "out_of_stock",
+  discontinued: "out_of_stock",
+};
+
+function availabilityOf(value: string): Availability | null {
+  const word = value.split(/[/:]/).at(-1)?.replace(/[\s_-]+/g, "").toLowerCase() ?? "";
+  return AVAILABILITY[word] ?? null;
+}
+
+/**
+ * A price as a number. schema.org asks for "1234.56", but hand-made markup
+ * has "0,99", "1.234,56" or "€ 1,234.56": the last "," or "." is the decimal
+ * point, the other is a thousands separator.
+ */
+export function parsePrice(amount: string): number | null {
+  const digits = amount.replace(/[^\d.,]/g, "");
+  const decimal = Math.max(digits.lastIndexOf(","), digits.lastIndexOf("."));
+  const normalized =
+    decimal < 0
+      ? digits
+      : `${digits.slice(0, decimal).replace(/[.,]/g, "")}.${digits.slice(decimal + 1)}`;
+  if (!/\d/.test(normalized)) return null;
+  const price = Number(normalized);
+  return Number.isFinite(price) && price >= 0 ? price : null;
+}
+
+// inventoryLevel: 11438, "11.438", or a QuantitativeValue { value: 11438 }.
+// Anything but a bare number ("5-7 days") is not a count.
+function quantityOf(value: Json | undefined): number | null {
+  const raw = value && typeof value === "object" && !Array.isArray(value) ? value.value : value;
+  if (typeof raw === "number") return Number.isInteger(raw) && raw >= 0 ? raw : null;
+  const s = text(raw);
+  if (!/^\d[\d.,\s]*$/.test(s)) return null;
+  const n = Number(s.replace(/\D/g, ""));
+  return Number.isSafeInteger(n) ? n : null;
+}
+
+function firstNode(value: Json | undefined): Node | null {
+  const first = Array.isArray(value) ? value[0] : value;
+  return first && typeof first === "object" && !Array.isArray(first) ? first : null;
 }
 
 // --- JSON-LD ----------------------------------------------------------------
@@ -288,6 +390,28 @@ function metaPrice(meta: Record<string, string>): ProductInfo["price"] {
   const amount = meta["product:price:amount"] || meta["og:price:amount"];
   if (!amount) return null;
   return { amount, currency: meta["product:price:currency"] || meta["og:price:currency"] || "" };
+}
+
+// --- microdata ----------------------------------------------------------------
+
+/**
+ * The first value of each wanted itemprop: from content= (<meta>), href=
+ * (<link itemprop="availability" href="…/InStock">) or the element's text.
+ * Item scopes aren't tracked — the first price on a product page is the
+ * product's own; related items come further down.
+ */
+function readMicrodata(html: string, props: string[]): Partial<Record<string, string>> {
+  const out: Partial<Record<string, string>> = {};
+  for (const match of html.matchAll(/<[a-z][\w-]*\b[^>]*\bitemprop\s*=[^>]*>/gi)) {
+    const tag = match[0];
+    for (const prop of attr(tag, "itemprop").split(/\s+/)) {
+      if (!props.includes(prop) || prop in out) continue;
+      const after = html.slice(match.index + tag.length, match.index + tag.length + 200);
+      const value = clean(attr(tag, "content") || attr(tag, "href") || after.split("<")[0]);
+      if (value) out[prop] = value;
+    }
+  }
+  return out;
 }
 
 // --- strings ------------------------------------------------------------------

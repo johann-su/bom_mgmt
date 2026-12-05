@@ -12,8 +12,10 @@ import { createGenericParts as createGeneric } from "@/lib/generic-part-mutation
 import { storePartFiles } from "@/lib/part-files";
 import { ensureCategories } from "@/lib/part-import";
 import { parseOrderUrl } from "@/lib/part-input";
-import { fetchProductInfo, fetchRemoteFile } from "@/lib/product-fetch";
+import { fetchProductInfo, fetchProductOffer, fetchRemoteFile } from "@/lib/product-fetch";
 import type { ProductInfo } from "@/lib/product-page";
+import { failedOffer, type SupplierOffer } from "@/lib/supplier-offers";
+import { isUuid } from "@/lib/utils";
 import { blobStore } from "@/lib/storage";
 import { logger } from "@/lib/logger";
 
@@ -83,6 +85,40 @@ export async function lookupOrderUrl(input: {
     return result;
   }
   return result;
+}
+
+/**
+ * "Check prices": reads each order link's page for its current offer (price,
+ * availability, stock) and keeps the results on the part for the Suppliers
+ * card. Links are read in parallel; one that fails keeps its error so the
+ * card can say why. Not an edit, so updatedAt stays.
+ */
+export async function checkOrderOffers(input: {
+  partId: string;
+}): Promise<Result & { checked?: number; priced?: number }> {
+  if (!(await getSession())) return { error: "You must be signed in" };
+  if (!isUuid(input.partId)) return { error: "Part not found" };
+  const part = await db.query.parts.findFirst({
+    where: eq(parts.id, input.partId),
+    columns: { id: true, orderUrls: true },
+  });
+  if (!part) return { error: "Part not found" };
+  if (part.orderUrls.length === 0) return { error: "The part has no order links" };
+
+  const checkedAt = new Date().toISOString();
+  const offers = await Promise.all(
+    part.orderUrls.map(async (url): Promise<SupplierOffer> => {
+      const result = await fetchProductOffer(url);
+      if ("error" in result) {
+        logger.info({ url, error: result.error }, "Price check failed");
+        return failedOffer(url, result.error, checkedAt);
+      }
+      return { url, checkedAt, ...result.offer };
+    }),
+  );
+  await db.update(parts).set({ orderOffers: offers }).where(eq(parts.id, part.id));
+  revalidatePath(`/parts/${part.id}`);
+  return { checked: offers.length, priced: offers.filter((o) => o.price !== null).length };
 }
 
 /**

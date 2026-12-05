@@ -1,0 +1,1 @@
+ALTER TABLE "parts" ADD COLUMN "order_offers" jsonb DEFAULT '[]'::jsonb NOT NULL;
