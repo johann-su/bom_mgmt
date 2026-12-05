@@ -10,6 +10,8 @@ import { isIconAttribute, type PartAttribute } from "@/lib/part-attributes";
 import { iconUrl, isIconId } from "@/lib/label-icons";
 import type { LocationOption } from "@/lib/location-tree";
 import { ACCEPTED_UPLOADS } from "@/lib/file-kind";
+import { formatBytes } from "@/lib/format";
+import type { ProvisionalValues } from "@/lib/part-duplicate";
 import { isNextRedirectError } from "@/lib/utils";
 import { levelChoices, TRACKING_INFO, TRACKING_MODES, type Tracking } from "@/lib/stock";
 import { Button } from "@/components/ui/button";
@@ -26,10 +28,10 @@ import {
 } from "@/components/ui/select";
 import { LocationPicker } from "@/components/location-picker";
 import { IconPickerDialog } from "@/components/icon-picker-dialog";
-import { attachShopFiles, createPart, lookupOrderUrl, updatePart } from "./actions";
+import { attachShopFiles, copyPartFiles, createPart, lookupOrderUrl, updatePart } from "./actions";
 import { applyGenerated, GENERATED_FIELDS, type GeneratedField } from "@/lib/generic-fill";
 import { GenericPartDialog } from "./generic-part-dialog";
-import { fillAttributes, shopFiles, suggestCategory, type ShopFile } from "./product-fill";
+import { fillable, fillAttributes, shopFiles, suggestCategory, type ShopFile } from "./product-fill";
 import { uploadPartFiles } from "./upload";
 
 export type PartFormValues = {
@@ -65,22 +67,37 @@ const EMPTY: PartFormValues = {
   notes: "",
 };
 
-// Fields "Fill from link" may set; it only fills the ones still empty.
+// Fields "Fill from link" may set; it only fills the ones still empty (or
+// still the duplicated part's, see fillable).
 const FILLABLE = ["name", "manufacturer", "mpn", "description"] as const;
+
+/** The part a new one is duplicated from (src/lib/part-duplicate.ts). */
+export type DuplicateOriginal = {
+  id: string;
+  name: string;
+  /** Its values the form was prefilled with that "Fill from link" may still
+   *  replace while the user hasn't changed them. */
+  provisional: ProvisionalValues;
+  /** Offered for copying, unticked: a variant's photo and datasheet differ. */
+  files: { id: string; filename: string; kind: "image" | "document"; size: number }[];
+};
 
 // Create and edit form. On create it also takes the first stock (location +
 // quantity) and files, so a newly bought part is put away in one go.
 // `prefill` seeds a new part (e.g. from a scanned bag label); `autoLookup`
-// then also runs "Fill from link" right away.
+// then also runs "Fill from link" right away. With `original` the prefill is
+// a copy of that part ("Duplicate").
 export function PartForm({
   part,
   prefill,
+  original,
   autoLookup,
   categories,
   locations,
 }: {
   part?: PartFormValues;
   prefill?: Partial<PartFormValues> & { initialQuantity?: number };
+  original?: DuplicateOriginal;
   autoLookup?: boolean;
   categories: { id: string; name: string }[];
   locations: LocationOption[];
@@ -117,6 +134,19 @@ export function PartForm({
   const [lookingUp, startLookup] = useTransition();
   // Which link "Fill from link" is reading, for its button label.
   const [lookupIndex, setLookupIndex] = useState<number | null>(null);
+  // The name as typed, to flag a duplicate's while it still equals the
+  // original's. The input stays uncontrolled: the fills write to it directly
+  // and then call syncName.
+  const [nameValue, setNameValue] = useState(initial.name);
+  // The original's files ticked for copying onto a duplicate (none at first).
+  const [copyFileIds, setCopyFileIds] = useState<string[]>([]);
+  // Set while "Create & duplicate" submits the form.
+  const thenDuplicate = useRef(false);
+
+  function syncName() {
+    const input = formRef.current?.elements.namedItem("name") as HTMLInputElement | null;
+    setNameValue(input?.value ?? "");
+  }
 
   // The attribute row whose icon is being picked (icon-1, icon-2: bin label pictures).
   const [pickingIcon, setPickingIcon] = useState<number | null>(null);
@@ -161,6 +191,7 @@ export function PartForm({
       const field = input(name);
       if (field) field.value = result.fields[name];
     }
+    syncName();
     if (categoryId === "none" || categoryId === "new") applyCategory(generated.category);
     setIcon(result.icon);
     setAttributes(result.attributes);
@@ -190,22 +221,30 @@ export function PartForm({
       }
       const product = result.product;
       const filled: string[] = [];
+      // On a duplicate, the copied values still unchanged may be replaced too.
+      const copied: Record<string, unknown> = original?.provisional ?? {};
       for (const name of FILLABLE) {
         const input = field(name);
         const value = product[name];
-        if (input && value && !input.value.trim()) {
+        const copiedValue = copied[name];
+        if (
+          input &&
+          value &&
+          value.trim() !== input.value.trim() &&
+          fillable(input.value, typeof copiedValue === "string" ? copiedValue : undefined)
+        ) {
           input.value = value;
           filled.push(name === "mpn" ? "MPN" : name);
         }
       }
+      syncName();
       if (categoryId === "none" && applyCategory(product.category)) filled.push("category");
       setShopCategory(product.category);
-      const added = product.attributes.filter(
-        (shop) => !attributes.some((a) => a.key.trim().toLowerCase() === shop.key.toLowerCase()),
-      ).length;
-      if (added > 0) {
-        setAttributes((prev) => fillAttributes(prev, product.attributes));
-        filled.push(`${added} attribute${added === 1 ? "" : "s"}`);
+      const copiedAttributes = original?.provisional.attributes;
+      const specs = fillAttributes(attributes, product.attributes, copiedAttributes).filled;
+      if (specs > 0) {
+        setAttributes((prev) => fillAttributes(prev, product.attributes, copiedAttributes).attributes);
+        filled.push(`${specs} attribute${specs === 1 ? "" : "s"}`);
       }
       const offered = shopFiles(product, field("name")?.value ?? "");
       setOfferedFiles(offered.map((f) => ({ ...f, checked: true })));
@@ -234,6 +273,7 @@ export function PartForm({
 
   function submit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
+    const duplicateNext = thenDuplicate.current;
     const form = new FormData(e.currentTarget);
     const values = {
       name: form.get("name"),
@@ -288,9 +328,14 @@ export function PartForm({
           // The part exists either way; say what didn't make it.
           if (upload.error) toast.error(`Part created, but: ${upload.error}`);
         }
+        if (copyFileIds.length) {
+          const copy = await copyPartFiles({ partId: result.id, fileIds: copyFileIds });
+          if (copy.error) toast.error(`Part created, but: ${copy.error}`);
+        }
         await attachOfferedFiles(result.id);
-        toast.success("Part created");
-        router.push(`/parts/${result.id}`);
+        // "Create & duplicate": on to the next sibling, starting from this one.
+        toast.success(duplicateNext ? "Part created — now the next one" : "Part created");
+        router.push(duplicateNext ? `/parts/new?from=${result.id}` : `/parts/${result.id}`);
       } catch (err) {
         if (!isNextRedirectError(err)) toast.error("Something went wrong");
       }
@@ -316,7 +361,13 @@ export function PartForm({
               placeholder="Heat-set insert M3×5"
               required
               autoFocus={!part}
+              onChange={(e) => setNameValue(e.target.value)}
             />
+            {original && nameValue.trim() === original.name.trim() && (
+              <p className="text-xs text-muted-foreground">
+                Still the original&apos;s name — change it so the two can be told apart.
+              </p>
+            )}
           </div>
           <div className="grid gap-2">
             <Label>Category</Label>
@@ -621,6 +672,32 @@ export function PartForm({
             <div className="grid gap-2 sm:col-span-2">
               <Label htmlFor="files">Images & datasheets</Label>
               <Input id="files" name="files" type="file" multiple accept={ACCEPTED_UPLOADS} />
+              {original && original.files.length > 0 && (
+                <div className="grid gap-1 text-sm">
+                  <span className="text-muted-foreground">Copy from {original.name}:</span>
+                  {original.files.map((file) => (
+                    <label key={file.id} className="flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        className="size-4 accent-primary"
+                        checked={copyFileIds.includes(file.id)}
+                        onChange={(e) =>
+                          setCopyFileIds((prev) =>
+                            e.target.checked ? [...prev, file.id] : prev.filter((id) => id !== file.id),
+                          )
+                        }
+                      />
+                      {file.kind === "document" ? (
+                        <FileText className="size-4 shrink-0 text-muted-foreground" />
+                      ) : (
+                        <ImageIcon className="size-4 shrink-0 text-muted-foreground" />
+                      )}
+                      <span className="min-w-0 flex-1 truncate">{file.filename}</span>
+                      <span className="text-xs text-muted-foreground">{formatBytes(file.size)}</span>
+                    </label>
+                  ))}
+                </div>
+              )}
             </div>
           </CardContent>
         </Card>
@@ -645,6 +722,23 @@ export function PartForm({
         <Button type="button" variant="outline" onClick={() => router.back()}>
           Cancel
         </Button>
+        {!part && (
+          <Button
+            type="button"
+            variant="outline"
+            disabled={pending}
+            title="Create this part, then start the next one from a copy of it"
+            onClick={() => {
+              // requestSubmit validates, then dispatches submit synchronously,
+              // so submit() has read the flag by the time it's reset.
+              thenDuplicate.current = true;
+              formRef.current?.requestSubmit();
+              thenDuplicate.current = false;
+            }}
+          >
+            Create & duplicate
+          </Button>
+        )}
         <Button type="submit" disabled={pending}>
           {pending ? "Saving…" : part ? "Save part" : "Create part"}
         </Button>

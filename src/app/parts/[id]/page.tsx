@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { asc, eq } from "drizzle-orm";
-import { ArrowRightLeft, ClipboardList, Inbox, PackagePlus, Pencil } from "lucide-react";
+import { ArrowRightLeft, ClipboardList, CopyPlus, Inbox, PackagePlus, Pencil } from "lucide-react";
 import { db } from "@/db";
 import { bomItems, boms, files, parts, stock } from "@/db/schema";
 import { requireSession } from "@/lib/auth";
@@ -141,6 +141,14 @@ export default async function PartPage({ params }: Params) {
             <Link href={`/parts/${id}/edit`}>
               <Pencil className="size-4" />
               Edit
+            </Link>
+          </Button>
+          {/* A sibling (the 3-pin next to the 2-pin) without retyping what
+              they share; src/lib/part-duplicate.ts decides what carries over. */}
+          <Button variant="outline" asChild>
+            <Link href={`/parts/new?from=${id}`} title="New part starting from a copy of this one">
+              <CopyPlus className="size-4" />
+              Duplicate
             </Link>
           </Button>
           <DeletePartButton partId={id} />

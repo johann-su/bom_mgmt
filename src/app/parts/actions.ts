@@ -9,7 +9,7 @@ import { genericType } from "@/lib/generic-families";
 import { MAX_UPLOAD_BYTES, remoteFilename } from "@/lib/file-kind";
 import * as mutations from "@/lib/part-mutations";
 import { createGenericParts as createGeneric } from "@/lib/generic-part-mutations";
-import { storePartFiles } from "@/lib/part-files";
+import { copyStoredFiles, storePartFiles } from "@/lib/part-files";
 import { ensureCategories } from "@/lib/part-import";
 import { parseOrderUrl } from "@/lib/part-input";
 import { fetchProductInfo, fetchProductOffer, fetchRemoteFile } from "@/lib/product-fetch";
@@ -194,6 +194,29 @@ export async function attachShopFiles(input: {
   return {
     attached: downloads.length,
     ...(failed.length ? { error: `Could not download ${failed.join(", ")}` } : {}),
+  };
+}
+
+/**
+ * Copies the files ticked on a duplicate's form from the original onto the
+ * new part (copyStoredFiles). Files that fail are reported; the others are
+ * still copied.
+ */
+export async function copyPartFiles(input: {
+  partId: string;
+  fileIds: string[];
+}): Promise<Result & { copied?: number }> {
+  if (!(await getSession())) return { error: "You must be signed in" };
+  if (!isUuid(String(input.partId))) return { error: "Part not found" };
+  const part = await db.query.parts.findFirst({ where: eq(parts.id, input.partId), columns: { id: true } });
+  if (!part) return { error: "Part not found" };
+  const ids = (Array.isArray(input.fileIds) ? input.fileIds : []).map(String).filter(isUuid).slice(0, 50);
+  const result = await copyStoredFiles(part.id, ids);
+  if ("error" in result) return result;
+  if (result.copied) revalidate(part.id);
+  return {
+    copied: result.copied,
+    ...(result.failed.length ? { error: `Could not copy ${result.failed.join(", ")}` } : {}),
   };
 }
 
