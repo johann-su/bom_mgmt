@@ -126,3 +126,51 @@ function parseLcsc(text: string): ScannedLabel | null {
 function toQuantity(value: string): number | null {
   return /^\d+$/.test(value) ? Number(value) : null;
 }
+
+// --- Plain codes ------------------------------------------------------------
+//
+// Most product packaging carries no structured label, only one identifier in
+// a 1D code: a Bambu Lab filament box has Code 128 "6977252426954" (a GTIN,
+// not GS1-128, so no lot or weight), and a Seeed Studio tub has Code 128
+// "101991421" (Seeed's SKU, which distributors list as the MPN). Material,
+// colour, weight and so on are only printed, and fixed per product, so the
+// identifier is all a scan needs to find the part.
+
+/** A code no label parser understood: a product's EAN/UPC, a maker's SKU, … */
+export type PlainCode = { code: string; gtin: boolean };
+
+/** Null for text that can't be a product identifier: empty, a URL, too long. */
+export function parsePlainCode(raw: string): PlainCode | null {
+  const code = raw.trim();
+  // Identifiers are short. A URL (Bambu's box QR is a marketing redirect)
+  // identifies no product, and control characters mean a label scanned badly.
+  if (!code || code.length > 64 || /[\x00-\x1f\x7f]/.test(code)) return null;
+  if (/^[a-z][a-z\d+.-]*:\/\//i.test(code)) return null;
+  return { code, gtin: isGtin(code) };
+}
+
+/** EAN-8, UPC-A, EAN-13 or GTIN-14 with a valid GS1 check digit. */
+export function isGtin(code: string): boolean {
+  if (!/^(\d{8}|\d{12,14})$/.test(code)) return false;
+  const digits = [...code].map(Number);
+  const check = digits.pop();
+  // Weights alternate 3, 1, 3, … from the digit next to the check digit.
+  const sum = digits.reverse().reduce((total, d, i) => total + d * (i % 2 === 0 ? 3 : 1), 0);
+  return (10 - (sum % 10)) % 10 === check;
+}
+
+/** How long the camera keeps looking for a bag's 2D label before settling for a 1D code. */
+export const PLAIN_CODE_DELAY_MS = 1000;
+
+/**
+ * Which of the codes in a camera frame to act on, or null to keep looking.
+ * Distributor bags print 1D codes (quantity, PO, line number) next to their
+ * 2D label, so a label wins whenever one is in view. Any other code is taken
+ * only after codes have been in view for PLAIN_CODE_DELAY_MS, which gives the
+ * 2D code time to decode.
+ */
+export function pickLabelCode(codes: string[], msInView: number): string | null {
+  const label = codes.find((code) => parseLabelBarcode(code));
+  if (label) return label;
+  return msInView >= PLAIN_CODE_DELAY_MS ? (codes[0] ?? null) : null;
+}

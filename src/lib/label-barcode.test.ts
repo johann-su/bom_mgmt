@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseLabelBarcode } from "@/lib/label-barcode";
+import { isGtin, parseLabelBarcode, parsePlainCode, pickLabelCode, PLAIN_CODE_DELAY_MS } from "@/lib/label-barcode";
 
 const GS = "\x1d";
 const RS = "\x1e";
@@ -70,4 +70,43 @@ test("LCSC brace format: pm = MPN, pc = LCSC number → product page link", () =
 test("anything else — a plain 1D code, a URL — is not a supplier label", () => {
   assert.equal(parseLabelBarcode("NE555P"), null);
   assert.equal(parseLabelBarcode("https://example.com"), null);
+});
+
+// Values read from real packaging (issue #8). Both are a lone identifier in
+// Code 128; everything else on the box is only printed.
+const BAMBU_BOX = "6977252426954"; // Bambu Lab PLA Basic refill: a GTIN-13
+const SEEED_TUB = "101991421"; // Seeed Studio XIAO nRF54L15: Seeed's SKU
+
+test("a product's 1D code is a plain code; a valid GTIN is flagged as one", () => {
+  assert.deepEqual(parsePlainCode(BAMBU_BOX), { code: BAMBU_BOX, gtin: true });
+  assert.deepEqual(parsePlainCode(` ${SEEED_TUB}\n`), { code: SEEED_TUB, gtin: false });
+});
+
+test("GTIN check digit: EAN-8, UPC-A, EAN-13 and GTIN-14 pass, a wrong check digit or length fails", () => {
+  for (const code of ["96385074", "036000291452", BAMBU_BOX, "00012345600012"]) assert.ok(isGtin(code), code);
+  // One digit off is the typo the check digit exists to catch.
+  assert.equal(isGtin("6977252426955"), false);
+  // 9 digits: no GTIN has this length, whatever its last digit.
+  assert.equal(isGtin(SEEED_TUB), false);
+});
+
+test("URLs and garbled reads are not plain codes", () => {
+  // Bambu's box QR: a marketing redirect that names no product.
+  assert.equal(parsePlainCode("https://e.bambulab.com/t?c=SmY5wwk01KbzL4RN"), null);
+  assert.equal(parsePlainCode("   "), null);
+  assert.equal(parsePlainCode("[)>\x1e061PNE555P"), null, "an EIGP label that failed to parse");
+  assert.equal(parsePlainCode("X".repeat(65)), null);
+});
+
+const MOUSER_LABEL = `>[)>${RS}06${GS}KPO-77${GS}14K001${GS}1PLM317T${GS}Q100${RS}${EOT}`;
+
+test("camera: a bag's 2D label beats the 1D codes printed beside it", () => {
+  assert.equal(pickLabelCode(["100", MOUSER_LABEL], 0), MOUSER_LABEL);
+  assert.equal(pickLabelCode(["100", MOUSER_LABEL], 5000), MOUSER_LABEL);
+});
+
+test("camera: a lone 1D code is taken only once the 2D label had time to decode", () => {
+  assert.equal(pickLabelCode([BAMBU_BOX], 0), null);
+  assert.equal(pickLabelCode([BAMBU_BOX], PLAIN_CODE_DELAY_MS), BAMBU_BOX);
+  assert.equal(pickLabelCode([], PLAIN_CODE_DELAY_MS), null);
 });

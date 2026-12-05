@@ -6,7 +6,14 @@ import { useRouter } from "next/navigation";
 import { toast } from "sonner";
 import { Camera, PackagePlus, ScanBarcode } from "lucide-react";
 import type { LocationOption } from "@/lib/location-tree";
-import { parseLabelBarcode, type ScannedLabel } from "@/lib/label-barcode";
+import {
+  parseLabelBarcode,
+  parsePlainCode,
+  pickLabelCode,
+  type PlainCode,
+  type ScannedLabel,
+} from "@/lib/label-barcode";
+import { resolveScannedLocation } from "@/lib/location-scan";
 import { canUseCamera } from "@/lib/barcode-detector";
 import { CameraScanner } from "@/components/camera-scanner";
 import { Button } from "@/components/ui/button";
@@ -26,19 +33,25 @@ import { LocationPicker } from "@/components/location-picker";
 import { findPartByLabel } from "./actions";
 import { changeStock } from "./stock-actions";
 
-// Distributor bag labels are Data Matrix (EIGP 114) or QR (LCSC).
-const LABEL_FORMATS = ["data_matrix", "qr_code"];
+// Distributor bag labels are Data Matrix (EIGP 114) or QR (LCSC); product
+// packaging carries an EAN/UPC or a maker's SKU in Code 128. Code 39 stays
+// out: it has no check digit, so a blurry frame can misread as one.
+const LABEL_FORMATS = ["data_matrix", "qr_code", "code_128", "ean_13", "ean_8", "upc_a", "upc_e"];
 
 type Match = { id: string; name: string; unit: string; mpn: string } | null;
 
-// Scan a distributor bag label (DigiKey, Mouser, LCSC, …) → book the received
-// quantity onto the matching part, or start a new part prefilled from the
-// label. After booking it's ready for the next bag.
+// A distributor's label (parsed), or any other code as a plain identifier.
+type Scan = { kind: "label"; label: ScannedLabel } | { kind: "code"; code: PlainCode };
+
+// Scan a distributor bag label (DigiKey, Mouser, LCSC, …) or a product's own
+// barcode → book the received quantity onto the matching part, or start a new
+// part prefilled from the label. After booking it's ready for the next bag.
+// A location's label sets where the stock goes.
 export function ScanLabelDialog({ locations }: { locations: LocationOption[] }) {
   const router = useRouter();
   const [open, setOpen] = useState(false);
   const [raw, setRaw] = useState("");
-  const [label, setLabel] = useState<ScannedLabel | null>(null);
+  const [scan, setScan] = useState<Scan | null>(null);
   const [match, setMatch] = useState<Match>(null);
   const [locationId, setLocationId] = useState<string | null>(null);
   const [quantity, setQuantity] = useState("");
@@ -47,49 +60,54 @@ export function ScanLabelDialog({ locations }: { locations: LocationOption[] }) 
 
   function reset() {
     setRaw("");
-    setLabel(null);
+    setScan(null);
     setMatch(null);
     setQuantity("");
   }
 
   function handleScan(text: string) {
-    const parsed = parseLabelBarcode(text);
-    if (!parsed) {
-      toast.error("Not a supplier label (EIGP 114 or LCSC) — or the scanner dropped its separators");
+    const label = parseLabelBarcode(text);
+    const location = label ? null : resolveScannedLocation(locations, text);
+    if (location) {
+      setLocationId(location.id);
+      toast.success(`Stock goes into ${location.name ? `${location.code} · ${location.name}` : location.code}`);
+      setRaw("");
+      return;
+    }
+    const code = label ? null : parsePlainCode(text);
+    const scanned: Scan | null = label ? { kind: "label", label } : code ? { kind: "code", code } : null;
+    if (!scanned) {
+      toast.error("Not a product code or supplier label — or the scanner dropped its separators");
       setRaw("");
       return;
     }
     startTransition(async () => {
-      const result = await findPartByLabel({
-        mpn: parsed.mpn,
-        supplierPartNumber: parsed.supplierPartNumber,
-      });
+      // A plain code is tried as an MPN (Seeed prints its SKU, which
+      // distributors use as the MPN) and as a shop's article number.
+      const result = await findPartByLabel(
+        scanned.kind === "label"
+          ? { mpn: scanned.label.mpn, supplierPartNumber: scanned.label.supplierPartNumber }
+          : { mpn: scanned.code.code, supplierPartNumber: scanned.code.code },
+      );
       if (result.error) {
         toast.error(result.error);
         return;
       }
-      setLabel(parsed);
+      setScan(scanned);
       setMatch(result.part ?? null);
-      setQuantity(parsed.quantity === null ? "" : String(parsed.quantity));
+      setQuantity(scanned.kind === "label" && scanned.label.quantity !== null ? String(scanned.label.quantity) : "");
     });
   }
 
   function book() {
-    if (!label || !match || !locationId) return;
+    if (!scan || !match || !locationId) return;
     startTransition(async () => {
-      const note = [
-        `${label.supplier || "Supplier"} label`,
-        label.purchaseOrder && `PO ${label.purchaseOrder}`,
-        label.salesOrder && `order ${label.salesOrder}`,
-      ]
-        .filter(Boolean)
-        .join(" · ");
       const result = await changeStock({
         partId: match.id,
         locationId: fromPickerValue(locationId),
         mode: "add",
         quantity,
-        note,
+        note: bookingNote(scan),
       });
       if (result.error) {
         toast.error(result.error);
@@ -100,17 +118,6 @@ export function ScanLabelDialog({ locations }: { locations: LocationOption[] }) 
       router.refresh();
     });
   }
-
-  const newPartHref = label
-    ? `/parts/new?${new URLSearchParams({
-        mpn: label.mpn || label.supplierPartNumber,
-        manufacturer: label.manufacturer,
-        orderUrl: label.orderUrl,
-        ...(label.quantity !== null ? { qty: String(label.quantity) } : {}),
-        // Fill the rest (category, specs, datasheet) from the shop page.
-        ...(label.orderUrl ? { lookup: "1" } : {}),
-      })}`
-    : "";
 
   return (
     <Dialog
@@ -131,14 +138,14 @@ export function ScanLabelDialog({ locations }: { locations: LocationOption[] }) 
       </DialogTrigger>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Scan a bag label</DialogTitle>
+          <DialogTitle>Scan a label</DialogTitle>
           <DialogDescription>
-            The 2D code on DigiKey, Mouser, LCSC and other distributor bags. Use a scanner (focus the
-            field below) or the camera.
+            The 2D code on DigiKey, Mouser, LCSC and other distributor bags, or a product&apos;s own
+            barcode. Use a scanner (focus the field below) or the camera.
           </DialogDescription>
         </DialogHeader>
 
-        {!label ? (
+        {!scan ? (
           <div className="grid gap-3">
             <form
               onSubmit={(e) => {
@@ -166,6 +173,7 @@ export function ScanLabelDialog({ locations }: { locations: LocationOption[] }) 
             {camera ? (
               <CameraScanner
                 formats={LABEL_FORMATS}
+                pick={pickLabelCode}
                 onResult={(text) => {
                   setCamera(false);
                   handleScan(text);
@@ -187,11 +195,19 @@ export function ScanLabelDialog({ locations }: { locations: LocationOption[] }) 
         ) : (
           <div className="grid gap-4 text-sm">
             <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
-              {label.supplier && <Field label="Supplier" value={label.supplier} />}
-              <Field label="MPN" value={label.mpn} mono />
-              {label.supplierPartNumber && <Field label="Supplier PN" value={label.supplierPartNumber} mono />}
-              {label.manufacturer && <Field label="Manufacturer" value={label.manufacturer} />}
-              {label.purchaseOrder && <Field label="PO" value={label.purchaseOrder} />}
+              {scan.kind === "label" ? (
+                <>
+                  {scan.label.supplier && <Field label="Supplier" value={scan.label.supplier} />}
+                  <Field label="MPN" value={scan.label.mpn} mono />
+                  {scan.label.supplierPartNumber && (
+                    <Field label="Supplier PN" value={scan.label.supplierPartNumber} mono />
+                  )}
+                  {scan.label.manufacturer && <Field label="Manufacturer" value={scan.label.manufacturer} />}
+                  {scan.label.purchaseOrder && <Field label="PO" value={scan.label.purchaseOrder} />}
+                </>
+              ) : (
+                <Field label={scan.code.gtin ? "EAN/UPC" : "Code"} value={scan.code.code} mono />
+              )}
             </dl>
             {match ? (
               <>
@@ -225,12 +241,12 @@ export function ScanLabelDialog({ locations }: { locations: LocationOption[] }) 
                 </div>
               </>
             ) : (
-              <p className="text-muted-foreground">No part with this MPN yet.</p>
+              <p className="text-muted-foreground">{noMatchText(scan)}</p>
             )}
           </div>
         )}
 
-        {label && (
+        {scan && (
           <DialogFooter>
             <Button variant="outline" onClick={reset}>
               Scan another
@@ -241,7 +257,7 @@ export function ScanLabelDialog({ locations }: { locations: LocationOption[] }) 
               </Button>
             ) : (
               <Button asChild>
-                <Link href={newPartHref}>
+                <Link href={newPartHref(scan)}>
                   <PackagePlus className="size-4" />
                   Create part
                 </Link>
@@ -252,6 +268,45 @@ export function ScanLabelDialog({ locations }: { locations: LocationOption[] }) 
       </DialogContent>
     </Dialog>
   );
+}
+
+function bookingNote(scan: Scan): string {
+  if (scan.kind === "code") return `Scanned ${scan.code.gtin ? "EAN/UPC" : "code"} ${scan.code.code}`;
+  const { label } = scan;
+  return [
+    `${label.supplier || "Supplier"} label`,
+    label.purchaseOrder && `PO ${label.purchaseOrder}`,
+    label.salesOrder && `order ${label.salesOrder}`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+function noMatchText(scan: Scan): string {
+  if (scan.kind === "label") return "No part with this MPN yet.";
+  // Parts have no field for a GTIN, and it isn't an MPN, so nothing stores it.
+  if (scan.code.gtin) {
+    return "No part found for this EAN/UPC. Parts can't store one, so this scan won't find a part created from here.";
+  }
+  return (
+    "No part has this code as its MPN or in an order link yet. " +
+    "Creating one uses it as the MPN, so the next scan finds it."
+  );
+}
+
+function newPartHref(scan: Scan): string {
+  if (scan.kind === "code") {
+    return scan.code.gtin ? "/parts/new" : `/parts/new?${new URLSearchParams({ mpn: scan.code.code })}`;
+  }
+  const { label } = scan;
+  return `/parts/new?${new URLSearchParams({
+    mpn: label.mpn || label.supplierPartNumber,
+    manufacturer: label.manufacturer,
+    orderUrl: label.orderUrl,
+    ...(label.quantity !== null ? { qty: String(label.quantity) } : {}),
+    // Fill the rest (category, specs, datasheet) from the shop page.
+    ...(label.orderUrl ? { lookup: "1" } : {}),
+  })}`;
 }
 
 function Field({ label, value, mono }: { label: string; value: string; mono?: boolean }) {

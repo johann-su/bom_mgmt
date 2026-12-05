@@ -31,6 +31,7 @@ import { PartThumb } from "@/components/part-thumb";
 import { StockDialog } from "@/components/stock-dialog";
 import { DeletePartButton } from "./delete-part-button";
 import { ForgetLocationButton } from "./forget-location-button";
+import { OrderButton } from "./order-button";
 import { PartFiles } from "./part-files";
 
 export const dynamic = "force-dynamic";
@@ -128,21 +129,13 @@ export default async function PartPage({ params }: Params) {
           </div>
         </div>
         <div className="flex gap-2">
-          {part.orderUrls[0] && (
-            // Out of stock or below minimum → the primary action is reordering,
-            // from the preferred (first) supplier; the others are listed below.
-            <Button variant={low || (counted && total === 0) ? "default" : "outline"} asChild>
-              <a
-                href={part.orderUrls[0]}
-                target="_blank"
-                rel="noopener noreferrer"
-                title={`Order from ${supplierName(part.orderUrls[0])}`}
-              >
-                <ShoppingCart className="size-4" />
-                Order
-              </a>
-            </Button>
-          )}
+          {/* Out of stock or below minimum → the primary action is reordering,
+              from the preferred (first) supplier; the others are in its menu. */}
+          <OrderButton
+            urls={part.orderUrls}
+            variant={low || (counted && total === 0) ? "default" : "outline"}
+          />
+
           <Button variant="outline" asChild>
             <Link href={`/parts/${id}/edit`}>
               <Pencil className="size-4" />

@@ -68,9 +68,22 @@ test("mergeOrderUrls appends new links and keeps the existing order", () => {
   ]);
 });
 
-test("supplierName labels a link by its host", () => {
+test("supplierName labels a link by its registrable domain, dropping www/country subdomains", () => {
   assert.equal(supplierName("https://www.digikey.com/en/products/x"), "digikey.com");
   assert.equal(supplierName("https://lcsc.com/product-detail/C1.html"), "lcsc.com");
+  assert.equal(supplierName("https://de.mouser.com/ProductDetail/x"), "mouser.com");
+  assert.equal(supplierName("https://www.reichelt.de/de/de/shop/produkt/x"), "reichelt.de");
+});
+
+test("supplierName keeps the shop label under two-part country suffixes like co.uk", () => {
+  // Naively keeping two labels would collapse every UK shop to "co.uk".
+  assert.equal(supplierName("https://www.rs-online.co.uk/web/p/x"), "rs-online.co.uk");
+  assert.equal(supplierName("https://www.amazon.co.jp/dp/x"), "amazon.co.jp");
+});
+
+test("supplierName leaves IPs and unparseable links alone", () => {
+  assert.equal(supplierName("http://192.168.1.20:8080/x"), "192.168.1.20");
+  assert.equal(supplierName("not a url"), "not a url");
 });
 
 test("order link without a scheme gets https:// (people paste 'lcsc.com/…')", () => {

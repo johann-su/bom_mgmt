@@ -127,14 +127,25 @@ function splitOrderUrls(raw: string): string[] {
   return raw.split(/[\s;]+/).filter(Boolean);
 }
 
+// Second-level labels that, under a two-letter country TLD, are still part of
+// the public suffix ("co.uk", "com.au", "ne.jp") — the shop name sits above.
+const COUNTRY_SECOND_LEVELS = new Set(["co", "com", "net", "org", "ne", "or", "ac", "gov", "edu"]);
+
 /**
- * The supplier a link points to, for labelling it: the host without "www."
- * ("lcsc.com"), or the link itself if it doesn't parse.
+ * The supplier a link points to, for labelling it: the registrable domain
+ * ("de.mouser.com" → "mouser.com", "www.rs-online.co.uk" → "rs-online.co.uk"),
+ * the bare host for IPs/localhost, or the link itself if it doesn't parse.
  */
 export function supplierName(url: string): string {
+  let host: string;
   try {
-    return new URL(url).hostname.replace(/^www\./, "");
+    host = new URL(url).hostname;
   } catch {
     return url;
   }
+  const labels = host.split(".");
+  if (labels.length <= 2 || /^[\d.]+$/.test(host) || host.startsWith("[")) return host;
+  const [second, tld] = labels.slice(-2);
+  const keep = tld.length === 2 && COUNTRY_SECOND_LEVELS.has(second) ? 3 : 2;
+  return labels.slice(-keep).join(".");
 }
